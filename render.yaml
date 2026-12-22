@@ -1,0 +1,16 @@
+# Tells render.com how to run the server on its free plan.
+services:
+  - type: web
+    name: blockyard-online
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: IP_HEADER
+        value: cf-connecting-ip
