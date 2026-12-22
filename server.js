@@ -31,7 +31,8 @@ const routes = {
     if (!NAME.test(b.name) || !challenges.has(b.challenge) || challenges.get(b.challenge) < Date.now()) throw new Refuse(400, 'Bad login');
     challenges.delete(b.challenge);
     const res = await fetch(`${SESSION}/session/minecraft/hasJoined?username=${b.name}&serverId=${joinId(b.challenge)}`, { signal: AbortSignal.timeout(8000) });
-    if (res.status !== 200) throw new Refuse(403, 'Mojang did not confirm this player');
+    if (res.status !== 200 && res.status !== 204) { console.error('Mojang answered', res.status); throw new Refuse(502, 'Mojang answered ' + res.status); }
+    if (res.status === 204) throw new Refuse(403, 'Mojang did not confirm this player');
     const id = String((await res.json()).id).toLowerCase();
     if (!UUID.test(id)) throw new Refuse(502, 'Unexpected answer from Mojang');
     const token = random(24); logins.set(token, { id, until: Date.now() + LOGIN });
