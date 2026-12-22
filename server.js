@@ -1,5 +1,6 @@
 // Blockyard Online: tells players which cape and emote other Blockyard players are using.
-// No dependencies and no database. Everything is in memory and players re-announce themselves, so restarts are harmless.
+// No dependencies and no database. Who is online is only in memory and players re-announce themselves, so restarts are harmless.
+// Ranks and what the owner made are kept by made.js.
 // Start: node server.js      Settings (environment): PORT, TRUST_PROXY=1 when behind a host's proxy, IP_HEADER if that
 // host puts the visitor's address in its own header, SESSION_HOST for tests.
 'use strict';
@@ -12,16 +13,17 @@ const ids = l => Array.isArray(l) && l.length <= 50 && l.every(x => typeof x ===
 const MINUTE = 60000, ONLINE = 45000, LOGIN = 12 * 60 * MINUTE;
 const challenges = new Map(), logins = new Map(), players = new Map(), pals = new Map(), hits = new Map();
 
-// badges.json: { "PlayerName": "vip" }, or a uuid without dashes in place of the name. Give these out for free: Mojang does not allow selling capes or mod features.
+// badges.json: { "PlayerName": "owner", "Someone": "vip" }, or a uuid without dashes in place of the name. Give these out for free: Mojang does not allow selling capes or mod features.
 let badges = {};
 const badgeFile = process.env.BADGES || path.join(__dirname, 'badges.json');
 function loadBadges() { try { badges = JSON.parse(fs.readFileSync(badgeFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') console.error('badges.json:', e.message); } }
 loadBadges();
-const badge = (id, name) => { const n = String(name).toLowerCase(); for (const k of Object.keys(badges)) if (k === id || k.toLowerCase() === n) return badges[k] === 'vip' ? 'vip' : ''; return ''; };
-// Everything for VIPs has a name that starts with vip_.
-const allowed = (word, b) => word.startsWith('vip_') && b !== 'vip' ? '' : word;
+const made = require('./made.js')(process.env, () => badges), Refuse = made.Refuse;
+// Everything for VIPs has a name that starts with vip_. Older launchers only know the badge "vip".
+const badge = r => r && r.vip ? 'vip' : '';
+const shown = r => r ? { name: r.name, color: r.color } : null;
+const allowed = (kind, word, r) => word.startsWith('vip_') && !badge(r) || !made.exists(kind, word) ? '' : word;
 
-class Refuse extends Error { constructor(code, text) { super(text); this.code = code; } }
 const random = n => crypto.randomBytes(n).toString('hex');
 // The id players join with is derived from our challenge, so it can never match a real Minecraft server's id.
 const joinId = c => crypto.createHash('sha1').update('blockyard-online:' + c).digest('hex');
@@ -46,7 +48,7 @@ const routes = {
     if (res.status === 204) throw new Refuse(403, 'Mojang did not confirm this player');
     const who = await res.json(), id = String(who.id).toLowerCase();
     if (!UUID.test(id)) throw new Refuse(502, 'Unexpected answer from Mojang');
-    const token = random(24); logins.set(token, { id, name: NAME.test(who.name) ? who.name : b.name, until: Date.now() + LOGIN });
+    const token = random(24), name = NAME.test(who.name) ? who.name : b.name; logins.set(token, { id, name, until: Date.now() + LOGIN }); made.login(id, name);
     return { token };
   },
   '/v1/sync': (b, ip) => {
@@ -54,17 +56,23 @@ const routes = {
     limit(me.id, 'sync', 120); // per player, because a whole household or host can share one address
     if (!WORD.test(b.cape) || !WORD.test(b.emote) || !Array.isArray(b.near) || b.near.length > 250) throw new Refuse(400, 'Bad request');
     const age = Math.min(MINUTE * 10, Math.max(0, +b.age || 0));
-    const mine = badge(me.id, me.name);
-    players.set(me.id, { name: me.name, cape: allowed(b.cape, mine), emote: allowed(b.emote, mine), start: now - age, seen: now });
+    const mine = made.rank(me.id, me.name);
+    players.set(me.id, { name: me.name, cape: b.cape, emote: b.emote, start: now - age, seen: now });
     const out = {};
     for (const id of b.near) {
       const p = typeof id === 'string' && UUID.test(id) && id !== me.id && players.get(id);
-      if (p && now - p.seen < ONLINE) out[id] = { cape: p.cape, emote: p.emote, age: now - p.start, badge: badge(id, p.name) };
+      if (p && now - p.seen < ONLINE) { const r = made.rank(id, p.name); out[id] = { cape: allowed('capes', p.cape, r), emote: allowed('emotes', p.emote, r), age: now - p.start, badge: badge(r), rank: shown(r) }; }
     }
-    return { badge: mine, players: out };
+    return { badge: badge(mine), rank: shown(mine), owner: made.isOwner(me.id, me.name), made: made.version(), players: out };
   },
   // The launcher asks this to know which capes to lock. A badge is public: everyone sees it in the player list.
-  '/v1/vip': b => { if (!UUID.test(b.id) || !NAME.test(b.name)) throw new Refuse(400, 'Bad request'); return { vip: badge(b.id, b.name) === 'vip' }; },
+  '/v1/vip': b => { if (!UUID.test(b.id) || !NAME.test(b.name)) throw new Refuse(400, 'Bad request'); const r = made.rank(b.id, b.name); return { vip: badge(r) === 'vip', rank: shown(r), owner: made.isOwner(b.id, b.name) }; },
+  // The owner's launcher cannot log in by itself, so the owner's game vouches for it: it hands over the fingerprint of the launcher's secret.
+  '/v1/pair': (b, ip) => { const me = known(b, ip); limit(me.id, 'pair', 10); return made.pair(me.id, me.name, b.key); },
+  '/v1/admin': async (b, ip) => {
+    const out = await made.run(b); if (b.do !== 'state') return out;
+    const now = Date.now(); return { ...out, online: [...players].filter(([, p]) => now - p.seen < ONLINE).slice(0, 300).map(([id, p]) => ({ id, name: p.name, rank: shown(made.rank(id, p.name)) })) };
+  },
   // Friends only see each other when both have added each other, and an invite only reaches the friends it names.
   // Everyone sends all of this again every few seconds, so an invite always carries the newest code and ends with its sender.
   '/v1/friends': (b, ip) => {
@@ -81,10 +89,10 @@ const routes = {
     return { friends: out };
   },
 };
-function body(req) {
+function body(req, most) {
   return new Promise((ok, no) => {
     let s = '', n = 0;
-    req.on('data', d => { if ((n += d.length) > 16384) { no(new Refuse(413, 'Too big')); req.destroy(); } else s += d; });
+    req.on('data', d => { if ((n += d.length) > most) { no(new Refuse(413, 'Too big')); req.destroy(); } else s += d; });
     req.on('end', () => { try { const o = JSON.parse(s || '{}'); if (!o || typeof o !== 'object') throw 0; ok(o); } catch { no(new Refuse(400, 'Not JSON')); } });
     req.on('error', no);
   });
@@ -95,16 +103,22 @@ const server = http.createServer(async (req, res) => {
     const own = process.env.IP_HEADER && req.headers[process.env.IP_HEADER];
     const ip = own ? String(own) : process.env.TRUST_PROXY === '1' ? String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket.remoteAddress : req.socket.remoteAddress;
     if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) { const now = Date.now(); let n = 0; for (const p of players.values()) if (now - p.seen < ONLINE) n++; return send(200, { name: 'Blockyard Online', online: n }); }
+    if (req.method === 'GET' && req.url === '/v1/made') { limit(ip, 'made', 120); return send(200, made.list()); }
+    const pic = req.method === 'GET' && /^\/v1\/cape\/(\w{1,24})\.png$/.exec(req.url);
+    if (pic) { limit(ip, 'pic', 600); const png = await made.picture(pic[1]); res.writeHead(200, { 'content-type': 'image/png', 'content-length': png.length, 'cache-control': 'public, max-age=31536000, immutable' }); return res.end(png); }
     const route = Object.hasOwn(routes, req.url) && routes[req.url];
     if (req.method !== 'POST' || !route) throw new Refuse(404, 'Not found');
-    if (req.url !== '/v1/sync' && req.url !== '/v1/friends') limit(ip, 'login', 60);
-    send(200, await route(await body(req), ip));
+    const admin = req.url === '/v1/admin';
+    if (req.url !== '/v1/sync' && req.url !== '/v1/friends') limit(ip, admin ? 'admin' : 'login', admin ? 120 : 60);
+    // Checked before anything big is read.
+    if (admin && !made.knows(req.headers['x-blockyard-key'])) { limit(ip, 'key', 20); req.resume(); throw new Refuse(403, 'This launcher is not connected to the owner.'); }
+    send(200, await route(await body(req, admin ? 4000000 : 16384), ip));
   } catch (e) {
     if (!(e instanceof Refuse)) console.error(req.url, e.message);
     send(e instanceof Refuse ? e.code : 502, { error: e instanceof Refuse ? e.message : 'Something went wrong' });
   }
 });
-server.requestTimeout = 15000;
+server.requestTimeout = 60000; server.headersTimeout = 15000;
 setInterval(() => {
   const now = Date.now();
   for (const [k, t] of challenges) if (t < now) challenges.delete(k);
